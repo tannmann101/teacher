@@ -1,0 +1,126 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Shared across budget-ledger and teacher -- both apps run against this
+    // one Firebase project (see README.md for why: Firebase project quota
+    // ran out, so teacher reuses budget-ledger's project instead of getting
+    // its own). Keep this file identical between the two repos and redeploy
+    // (`npx firebase-tools deploy --only firestore:rules --project household-ledger-c37a7`)
+    // from whichever repo you just edited it in -- the deployed rules file
+    // is one document per project, so a deploy from either repo replaces
+    // the whole thing.
+    function isAllowed() {
+      return request.auth != null &&
+        request.auth.token.email in [
+          'tannerwesgardner@gmail.com',
+          'rochelleygardner@gmail.com'
+        ];
+    }
+
+    // ---- budget-ledger ------------------------------------------------
+
+    // Guards against a client bug (or a stray manual edit) corrupting the
+    // shared document everyone reads and writes -- checks each core field's
+    // *type* when required, not every nested item's shape, so the schema can
+    // still evolve (new fields, renamed assumption keys) without a rules
+    // deploy blocking legitimate writes. income/transactions/expenses/history
+    // used to live here too but moved into their own subcollections below
+    // (one small document per item, instead of ever-growing arrays inside
+    // this single document) -- a legacy document written before that split
+    // may still briefly have those fields as arrays; reads aren't validated,
+    // so the app's self-migration on load can still see and move them.
+    function isValidLedger(d) {
+      return d.checking is number &&
+        d.savings is number &&
+        d.debts is list &&
+        d.bills is list &&
+        d.categories is list &&
+        (!('assumptions' in d) || d.assumptions is map) &&
+        (!('_rev' in d) || d._rev is number);
+    }
+
+    function isValidHistoryItem(d) {
+      return d.date is string && d.checking is number && d.savings is number && d.debt is number;
+    }
+    function isValidIncomeItem(d) {
+      return d.date is string && d.amount is number;
+    }
+    function isValidExpenseItem(d) {
+      return d.categoryId is string && d.amount is number && d.month is string;
+    }
+    function isValidTransactionItem(d) {
+      return d.date is string && d.type is string && d.amount is number;
+    }
+
+    match /ledger/{docId} {
+      allow read: if isAllowed();
+      allow create, update: if isAllowed() && isValidLedger(request.resource.data);
+      allow delete: if false;
+
+      match /history/{itemId} {
+        allow read, delete: if isAllowed();
+        allow create, update: if isAllowed() && isValidHistoryItem(request.resource.data);
+      }
+      match /income/{itemId} {
+        allow read, delete: if isAllowed();
+        allow create, update: if isAllowed() && isValidIncomeItem(request.resource.data);
+      }
+      match /expenses/{itemId} {
+        allow read, delete: if isAllowed();
+        allow create, update: if isAllowed() && isValidExpenseItem(request.resource.data);
+      }
+      match /transactions/{itemId} {
+        allow read, delete: if isAllowed();
+        allow create, update: if isAllowed() && isValidTransactionItem(request.resource.data);
+      }
+    }
+
+    // ---- teacher --------------------------------------------------------
+
+    function formatValues() {
+      return ['lesson', 'presentation', 'discussion-prompt', 'reference-note'];
+    }
+
+    // blocks/canvasNodes are checked as `is list` only -- rules can't loop
+    // over list elements to validate each block/node's inner shape, so
+    // internal shape stays the client's responsibility, same trust boundary
+    // as every sibling app's embedded arrays.
+    function isValidItem(d) {
+      return d.title is string && d.title.size() > 0 &&
+        d.format in formatValues() &&
+        d.source is string &&
+        d.notes is string &&
+        d.createdAt is number &&
+        d.updatedAt is number &&
+        (!('tags' in d) || d.tags is list) &&
+        (!('blocks' in d) || d.blocks is list) &&
+        (!('canvasNodes' in d) || d.canvasNodes is list);
+    }
+
+    match /items/{itemId} {
+      allow read, delete: if isAllowed();
+      allow create, update: if isAllowed() && isValidItem(request.resource.data);
+    }
+
+    function isValidThread(d) {
+      return d.title is string && d.title.size() > 0 &&
+        d.createdAt is number && d.updatedAt is number &&
+        (!('itemRefs' in d) || d.itemRefs is list);
+    }
+    function isValidMessage(d) {
+      return d.text is string && d.text.size() > 0 &&
+        d.senderEmail is string && d.createdAt is number;
+    }
+
+    match /threads/{threadId} {
+      allow read, delete: if isAllowed();
+      allow create, update: if isAllowed() && isValidThread(request.resource.data);
+
+      match /messages/{messageId} {
+        allow read: if isAllowed();
+        allow create: if isAllowed() && isValidMessage(request.resource.data);
+        allow update, delete: if false; // append-only
+      }
+    }
+  }
+}
